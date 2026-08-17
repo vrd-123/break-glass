@@ -19,10 +19,13 @@ header() {
 
 divider() { echo -e "${CYAN}───────────────────────────────────────────────────────────────${NC}"; }
 
-# Command echo — writes to stderr so [CMD] lines don't leak into $() captures
+# Command echo. The executed commands are the audit trail, so --quiet only
+# suppresses the terminal copy — the log file always gets one.
 show_cmd() {
     if [[ "$VERBOSE" == true ]]; then
         echo -e "${MAGENTA}[CMD]${NC} $*" >&2
+    elif [[ -n "${LOG_FD:-}" ]]; then
+        echo "[CMD] $*" >&"$LOG_FD"
     fi
 }
 
@@ -32,9 +35,12 @@ run_cmd() {
     "$@"
 }
 
-# Run a command inside the break-glass pod with echo
-pod_exec() {
-    local cmd_string="$1"
-    show_cmd "kubectl exec --context ${KUBE_CONTEXT_ALIAS} -n ${NAMESPACE} ${POD_NAME} -- sh -c \"${cmd_string}\""
-    kubectl exec --context "$KUBE_CONTEXT_ALIAS" -n "$NAMESPACE" "$POD_NAME" -- sh -c "$cmd_string"
+# Run a host-side command, capturing its combined output in RUN_OUT and
+# returning its real exit status. The [CMD] echo is emitted before the capture
+# starts, so it cannot leak into RUN_OUT.
+run_capture() {
+    local status=0
+    show_cmd "$@"
+    RUN_OUT=$("$@" 2>&1) || status=$?
+    return "$status"
 }
