@@ -7,7 +7,7 @@ TICKET_SUMMARY="BlueKC: Copy Clinical data file from Prod to Stage and Dev"
 
 SOURCE="s3://prodops-bot-test-prd/raw/sftp/test-client/"
 DEST="s3://prodops-bot-test-stg/raw/sftp/test-client/"
-DEST_2="s3://prodops-bot-test-dev/raw/sftp/test-client//"
+DEST_2="s3://prodops-bot-test-dev/raw/sftp/test-client/"
 
 FILES=(
   "provider_roster_v3.json"

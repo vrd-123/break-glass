@@ -23,8 +23,9 @@ run_phase_00() {
         warn "jq not found — script will work but some output may be raw JSON"
     fi
 
-    if [[ "${TERM_PROGRAM:-}" == "vscode" ]] || [[ "${PSModulePath:-}" != "" ]]; then
-        warn "Detected possible PowerShell/VDI environment."
-        warn "If you encounter 'error: Invalid JSON Patch', re-run in Git Bash."
-    fi
+    case "${OSTYPE:-}" in
+        msys*|cygwin*)
+            info "Windows POSIX shell (Git Bash) detected — required on VDI for the pod --overrides JSON to parse."
+            ;;
+    esac
 }

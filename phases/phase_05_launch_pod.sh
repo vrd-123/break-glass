@@ -2,10 +2,14 @@
 # phases/phase_05_launch_pod.sh — Create Break-Glass Pod
 
 run_phase_05() {
+    NAMESPACE="${NAMESPACE:-break-glass}"
+
     if should_skip_phase 5; then
         skip "Phase 5: Launch Break-Glass Pod (checkpoint)"
-        POD_NAME="${POD_NAME:-s3-sync-pod}"
-        NAMESPACE="${NAMESPACE:-break-glass}"
+        if [[ -z "${POD_NAME:-}" ]]; then
+            error "No pod name in the checkpoint — cannot reattach. Re-run from Phase 5."
+            exit 1
+        fi
         POD_STATUS=$(kubectl get pod "$POD_NAME" -n "$NAMESPACE" --context "$KUBE_CONTEXT_ALIAS" \
             -o jsonpath='{.status.phase}' 2>/dev/null || echo "NotFound")
         if [[ "$POD_STATUS" != "Running" ]]; then
@@ -13,13 +17,18 @@ run_phase_05() {
             SKIP_POD_CREATE=false
         else
             success "Pod '$POD_NAME' is still Running from previous session."
-            SKIP_POD_CREATE=true
+            success "Reattached to pod '$POD_NAME'."
+            POD_CREATED=true
+            # Don't checkpoint phase 5 here: the checkpoint is already further
+            # along, and rewriting it would lose that progress.
+            return
         fi
     else
         header "Phase 5: Launch Break-Glass Pod"
 
-        POD_NAME="s3-sync-pod"
-        NAMESPACE="break-glass"
+        # A shared fixed name lets two operators collide, and the "delete
+        # existing pod" branch below would then kill a colleague's transfer.
+        POD_NAME="s3-sync-$(dns_safe "$TICKET_ID" 20)-$(dns_safe "$(whoami)" 12)-$(date +%H%M%S)"
         SKIP_POD_CREATE=false
 
         if kubectl get pod "$POD_NAME" -n "$NAMESPACE" --context "$KUBE_CONTEXT_ALIAS" &>/dev/null; then
@@ -31,8 +40,7 @@ run_phase_05() {
             case $SELECTED_INDEX in
                 0)
                     info "Deleting existing pod..."
-                    run_cmd kubectl delete pod "$POD_NAME" -n "$NAMESPACE" \
-                        --context "$KUBE_CONTEXT_ALIAS" --wait
+                    delete_pod --wait
                     success "Pod deleted."
                     ;;
                 1)
@@ -45,6 +53,7 @@ run_phase_05() {
                     fi
                     success "Pod is Running. Reusing."
                     SKIP_POD_CREATE=true
+                    POD_CREATED=true
                     ;;
                 2) warn "Aborted."; exit 0 ;;
             esac
@@ -54,17 +63,31 @@ run_phase_05() {
     if [[ "${SKIP_POD_CREATE:-false}" != "true" ]]; then
         info "Creating break-glass pod: $POD_NAME"
         info "  Namespace:      $NAMESPACE"
-        info "  Image:          amazon/aws-cli:latest"
+        info "  Image:          $POD_IMAGE"
         info "  ServiceAccount: break-glass"
         info "  Context:        $KUBE_CONTEXT_ALIAS"
+        info "  Deadline:       ${POD_TTL_SECONDS}s (enforced by Kubernetes)"
+
+        if [[ "$POD_IMAGE" == *:latest ]]; then
+            warn "Image tag ':latest' is mutable, so runs are not reproducible for audit."
+            warn "Set BREAK_GLASS_IMAGE (or --pod-image) to a pinned digest from internal ECR."
+        fi
+
+        # activeDeadlineSeconds makes Kubernetes reap the pod even if this
+        # script never gets to clean up, so the break-glass role cannot stay
+        # attached to a forgotten pod indefinitely.
+        POD_OVERRIDES=$(printf '{ "spec": { "serviceAccountName": "break-glass", "activeDeadlineSeconds": %s }}' "$POD_TTL_SECONDS")
 
         run_cmd kubectl run "$POD_NAME" \
             --context "$KUBE_CONTEXT_ALIAS" \
             --namespace "$NAMESPACE" \
-            --image amazon/aws-cli:latest \
-            --overrides '{ "spec": { "serviceAccount": "break-glass" }}' \
+            --image "$POD_IMAGE" \
+            --overrides "$POD_OVERRIDES" \
+            --labels "app=break-glass-s3-copy,ticket=$(dns_safe "$TICKET_ID" 40),owner=$(dns_safe "$(whoami)" 40)" \
             --restart=Never \
-            --command -- sleep 86400
+            --command -- sleep "$POD_TTL_SECONDS"
+
+        POD_CREATED=true
 
         info "Waiting for pod to reach Running state..."
         WAIT_TIMEOUT=120
@@ -84,7 +107,7 @@ run_phase_05() {
             ELAPSED=$((ELAPSED + 3))
             echo -ne "  Status: $POD_STATUS (${ELAPSED}s elapsed)\r"
         done
-
-        save_checkpoint 5
     fi
+
+    save_checkpoint 5
 }

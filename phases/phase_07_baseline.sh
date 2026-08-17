@@ -12,30 +12,35 @@ run_phase_07() {
     info "Capturing object count + total size for source and destination(s)..."
     divider
 
-    SOURCE_LS_URI="${SOURCE_S3_URI}/"
+    SOURCE_TOTAL_OBJECTS=""
+    SOURCE_TOTAL_SIZE=""
 
-    info "SOURCE: ${SOURCE_LS_URI}"
-    SOURCE_BASELINE=$(pod_exec "aws s3 ls '${SOURCE_LS_URI}' --recursive --human-readable --summarize 2>&1") || true
-    if echo "$SOURCE_BASELINE" | grep -qi "error\|denied\|forbidden\|invalid"; then
-        warn "Could not list source — output:"
-        echo "$SOURCE_BASELINE"
+    info "SOURCE: ${SOURCE_S3_URI}/"
+    if pod_capture "aws s3 ls '${SOURCE_S3_URI}/' --recursive --human-readable --summarize"; then
+        printf '%s\n' "$POD_OUT" | tail -n 2
+        SOURCE_TOTAL_OBJECTS=$(_summarize_field "$POD_OUT" "Total Objects")
+        SOURCE_TOTAL_SIZE=$(_summarize_field "$POD_OUT" "Total Size")
     else
-        echo "$SOURCE_BASELINE" | tail -n 2
+        warn "Could not list source — output:"
+        echo "$POD_OUT"
     fi
 
     for dest in "${DEST_S3_URIS[@]}"; do
         divider
-        DEST_LS_URI="${dest}/"
-        info "DESTINATION: ${DEST_LS_URI}"
-        DEST_BASELINE=$(pod_exec "aws s3 ls '${DEST_LS_URI}' --recursive --human-readable --summarize 2>&1") || true
-        if echo "$DEST_BASELINE" | grep -qi "error\|denied\|forbidden\|invalid"; then
-            warn "Could not list destination: $dest — output:"
-            echo "$DEST_BASELINE"
+        info "DESTINATION: ${dest}/"
+        if pod_capture "aws s3 ls '${dest}/' --recursive --human-readable --summarize"; then
+            printf '%s\n' "$POD_OUT" | tail -n 2
         else
-            echo "$DEST_BASELINE" | tail -n 2
+            warn "Could not list destination: $dest — output:"
+            echo "$POD_OUT"
         fi
     done
     divider
 
     save_checkpoint 7
+}
+
+# Pull one "Total Objects:" / "Total Size:" value out of an --summarize listing.
+_summarize_field() {
+    printf '%s\n' "$1" | sed -n "s/^[[:space:]]*$2:[[:space:]]*\(.*\)$/\1/p" | tail -n 1
 }
