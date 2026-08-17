@@ -17,8 +17,11 @@ run_phase_05() {
             SKIP_POD_CREATE=false
         else
             success "Pod '$POD_NAME' is still Running from previous session."
-            SKIP_POD_CREATE=true
+            success "Reattached to pod '$POD_NAME'."
             POD_CREATED=true
+            # Don't checkpoint phase 5 here: the checkpoint is already further
+            # along, and rewriting it would lose that progress.
+            return
         fi
     else
         header "Phase 5: Launch Break-Glass Pod"

@@ -167,7 +167,9 @@ FAILED_OBJECTS=()
 POD_OUT=""
 RUN_OUT=""
 
-trap cleanup_on_exit EXIT INT TERM
+trap 'cleanup_on_exit' EXIT
+trap 'cleanup_on_exit INT' INT
+trap 'cleanup_on_exit TERM' TERM
 
 # ─── Handle --clear-checkpoints ─────────────────────────────────────────────
 if [[ "$CLI_CLEAR_CHECKPOINTS" == true ]]; then

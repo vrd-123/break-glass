@@ -53,7 +53,10 @@ pod_job_wait() {
     local marker="__BREAK_GLASS_RC__"
 
     while true; do
-        if ! pod_capture "tail -n +$((shown + 1)) '${POD_JOB_LOG}' 2>/dev/null; echo '${marker}'; cat '${POD_JOB_RC}' 2>/dev/null"; then
+        # The remote command exits 0 even while the job is still running (no rc
+        # file yet); a missing marker means the exec itself failed.
+        if ! pod_capture "tail -n +$((shown + 1)) '${POD_JOB_LOG}' 2>/dev/null; echo '${marker}'; cat '${POD_JOB_RC}' 2>/dev/null; exit 0" \
+            || [[ "$POD_OUT" != *"${marker}"* ]]; then
             warn "Lost contact with the pod while polling; the transfer keeps running. Retrying in ${poll_interval}s."
             sleep "$poll_interval"
             continue
@@ -83,8 +86,15 @@ delete_pod() {
 # Registered on EXIT/INT/TERM. Without this, any unexpected failure or Ctrl-C
 # leaves a pod holding the break-glass IAM role until its deadline expires.
 cleanup_on_exit() {
-    local rc=$?
+    local rc=$? sig="${1:-}"
     trap - EXIT INT TERM
+
+    # On a signal $? is usually 0, which would report an interrupted transfer
+    # as a successful run.
+    case "$sig" in
+        INT)  rc=130 ;;
+        TERM) rc=143 ;;
+    esac
 
     if [[ "${POD_CREATED:-false}" == true && "${CLEANUP_DONE:-false}" != true ]]; then
         echo ""
