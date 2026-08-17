@@ -38,13 +38,14 @@ run_phase_02() {
 
     # List EKS clusters
     info "Listing EKS clusters in region $REGION..."
-    CLUSTERS_JSON=$(run_cmd aws eks list-clusters --region "$REGION" --profile "$AWS_PROFILE" --output json 2>&1) || {
+    if ! run_capture aws eks list-clusters --region "$REGION" --profile "$AWS_PROFILE" \
+        --query 'clusters[]' --output text; then
         error "Failed to list EKS clusters:"
-        echo "$CLUSTERS_JSON"
+        echo "$RUN_OUT"
         exit 1
-    }
+    fi
 
-    mapfile -t CLUSTERS < <(echo "$CLUSTERS_JSON" | grep -oP '(?<=")[^"]+(?=")' | grep -v "clusters")
+    mapfile -t CLUSTERS < <(printf '%s\n' "$RUN_OUT" | tr '\t' '\n' | sed '/^[[:space:]]*$/d')
     if [[ ${#CLUSTERS[@]} -eq 0 ]]; then
         error "No EKS clusters found in $REGION."
         exit 1
@@ -56,19 +57,31 @@ run_phase_02() {
 
     echo ""
     info "Fetching cluster ARN..."
-    CLUSTER_ARN=$(run_cmd aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" --profile "$AWS_PROFILE" \
-        --query "cluster.arn" --output text 2>&1) || {
+    if run_capture aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" \
+        --profile "$AWS_PROFILE" --query "cluster.arn" --output text; then
+        CLUSTER_ARN="$RUN_OUT"
+        success "Cluster ARN: $CLUSTER_ARN"
+    else
         warn "Could not fetch cluster ARN (non-blocking):"
-        echo "$CLUSTER_ARN"
+        echo "$RUN_OUT"
         CLUSTER_ARN="(unavailable)"
-    }
-    success "Cluster ARN: $CLUSTER_ARN"
+    fi
 
     echo ""
     read -rp "$(echo -e "${BOLD}Enter kubectl context alias${NC} (e.g., bluekc-prd, ngdev02): ")" KUBE_CONTEXT_ALIAS
     if [[ -z "$KUBE_CONTEXT_ALIAS" ]]; then
         error "Context alias cannot be empty."
         exit 1
+    fi
+
+    # An existing alias is about to be repointed silently, which is how a run
+    # ends up against the wrong cluster.
+    EXISTING_CLUSTER=$(kubectl config view -o "jsonpath={.contexts[?(@.name=='${KUBE_CONTEXT_ALIAS}')].context.cluster}" 2>/dev/null || true)
+    if [[ -n "$EXISTING_CLUSTER" && "$EXISTING_CLUSTER" != "$CLUSTER_ARN" ]]; then
+        warn "Context alias '$KUBE_CONTEXT_ALIAS' already exists and points at:"
+        warn "  $EXISTING_CLUSTER"
+        warn "It will be repointed to: $CLUSTER_ARN"
+        confirm_proceed "Repoint alias '$KUBE_CONTEXT_ALIAS' to the selected cluster?"
     fi
 
     info "Updating kubeconfig..."

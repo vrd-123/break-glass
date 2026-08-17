@@ -17,11 +17,13 @@ run_phase_13() {
   Cluster:        ${CLUSTER_NAME} (${CLUSTER_ARN})
   Context:        ${KUBE_CONTEXT_ALIAS}
   Pod:            ${POD_NAME} (namespace: ${NAMESPACE})
+  Pod Identity:   ${POD_IDENTITY_ARN:-unknown}
   Copy Mode:      ${COPY_MODE}
   Source:         ${SOURCE_S3_URI}
 $(for ((i=0; i<${#DEST_S3_URIS[@]}; i++)); do echo "  Dest $((i+1)):         ${DEST_S3_URIS[$i]}"; done)
   Duration:       ${COPY_DURATION:-0}s
-  Errors:         ${COPY_ERRORS:-0}
+  Failed dests:   ${COPY_ERRORS:-0} of ${#DEST_S3_URIS[@]}
+  Failed objects: ${COPY_FAILED_OBJECTS:-0}
   Local Log:      ${LOG_FILE}
 $(if [[ "$LOG_UPLOADED" == true ]]; then echo "  S3 Logs:        ${LOG_S3_PREFIX}/"; fi)
 ╚═══════════════════════════════════════════════════════════════╝
@@ -30,8 +32,7 @@ EOF
     # Upload summary to S3 if logs were uploaded
     if [[ "$LOG_UPLOADED" == true ]]; then
         info "Uploading summary to S3..."
-        run_cmd aws s3 cp "$SUMMARY_FILE" "${LOG_S3_PREFIX}/summary_${TICKET_ID}_${TIMESTAMP}.txt" \
-            --profile "$AWS_PROFILE" --region "$REGION" 2>/dev/null \
+        _upload_one "$SUMMARY_FILE" "${LOG_S3_PREFIX}/summary_${TICKET_ID}_${TIMESTAMP}.txt" \
             || warn "Could not upload summary to S3 (non-blocking)."
     fi
 
@@ -49,8 +50,8 @@ $(if [[ "$COPY_MODE" == "cp-files" ]]; then echo "* _Files:_"; for f in "${FILES
 * _Cluster:_ ${CLUSTER_NAME} (context: ${KUBE_CONTEXT_ALIAS})
 * _Pod:_ ${POD_NAME} (namespace: ${NAMESPACE})
 * _Duration:_ ${COPY_DURATION:-0}s
-* _Validation:_ Dry-run post-copy shows no remaining differences.
-$(if [[ "${COPY_ERRORS:-0}" -gt 0 ]]; then echo "* _⚠️ Errors:_ ${COPY_ERRORS} destination(s) had issues — see thread for details."; fi)
+* _Validation:_ See Phase 11 output for the post-copy dry-run result.
+$(if [[ "${COPY_ERRORS:-0}" -gt 0 ]]; then echo "* _⚠️ Errors:_ ${COPY_ERRORS} destination(s), ${COPY_FAILED_OBJECTS:-0} object(s) failed — see thread for details."; fi)
 $(if [[ "$LOG_UPLOADED" == true ]]; then echo "* _Logs:_ {{${LOG_S3_PREFIX}/}}"; fi)
 * _Executed by:_ $(whoami) on $(date '+%Y-%m-%d %H:%M %Z')
 EOF

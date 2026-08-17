@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # phases/phase_03_collect_inputs.sh — Collect Copy Task Inputs
-# MODIFIED: Supports importing from bot-generated ticket_vars.sh
+# Supports importing from bot-generated ticket_vars.sh
 
 run_phase_03() {
     if should_skip_phase 3; then
@@ -8,9 +8,18 @@ run_phase_03() {
         return
     fi
 
+    # --import already loaded and validated the inputs.
+    if [[ "${INPUTS_IMPORTED:-false}" == true ]]; then
+        header "Phase 3: Collect Copy Task Inputs (auto-imported)"
+        success "Variables loaded from: $CLI_IMPORT_FILE"
+        _select_pod_mode
+        save_checkpoint 3
+        return
+    fi
+
     header "Phase 3: Collect Copy Task Inputs"
 
-    # ── NEW: Import or Manual entry ──
+    # ── Import or Manual entry ──
     select_option "How would you like to provide copy task inputs?" \
         "Import from bot-generated file (ticket_vars.sh)" \
         "Enter manually (interactive prompts)"
@@ -24,50 +33,67 @@ run_phase_03() {
         if import_ticket_vars "$VARS_PATH"; then
             info "Inputs imported. Selecting pod lifecycle mode..."
         else
-            error "Import failed. Falling back to manual entry."
+            warn "Import not used. Falling back to manual entry."
             _collect_inputs_manual
         fi
     else
-        # ── Manual entry mode (original) ──
+        # ── Manual entry mode ──
         _collect_inputs_manual
     fi
 
-    # Pod lifecycle mode (common to both paths)
+    _select_pod_mode
+    save_checkpoint 3
+}
+
+# Pod lifecycle mode, common to the import and manual paths.
+_select_pod_mode() {
     echo ""
     select_option "Pod lifecycle mode (Confluence Section 4):" \
         "Option A — Interactive + auto-cleanup (--rm, recommended for quick tasks)" \
         "Option B — Keep pod running (delete manually later, for long transfers)"
     POD_MODE_INDEX=$SELECTED_INDEX
-
-    save_checkpoint 3
 }
 
-# Internal: Manual input collection (original Phase 3 logic)
+# Internal: prompt until a valid S3 URI is entered, result in READ_S3_URI
+_read_s3_uri() {
+    local prompt="$1" value
+    while true; do
+        read -rp "$(echo -e "${BOLD}${prompt}${NC}: ")" value
+        if [[ -z "$value" ]]; then
+            error "An S3 URI is required."
+            continue
+        fi
+        value=$(strip_trailing_slash "$value")
+        if validate_s3_uri "$value"; then
+            READ_S3_URI="$value"
+            return
+        fi
+        error "Not a valid S3 URI. Expected s3://bucket/prefix with no empty path segment ('//')."
+    done
+}
+
+# Internal: Manual input collection
 _collect_inputs_manual() {
-    read -rp "$(echo -e "${BOLD}Enter Jira Ticket ID${NC} (e.g., PRODOPS-3579): ")" TICKET_ID
-    TICKET_ID="${TICKET_ID:-UNKNOWN}"
+    while true; do
+        read -rp "$(echo -e "${BOLD}Enter Jira Ticket ID${NC} (e.g., PRODOPS-3579): ")" TICKET_ID
+        validate_ticket_id "${TICKET_ID:-}" && break
+        error "Expected a ticket id like PRODOPS-3579 — it is used in log paths and file names."
+    done
 
     echo ""
-    read -rp "$(echo -e "${BOLD}Enter Source S3 URI${NC} (e.g., s3://bucket/prefix/): ")" SOURCE_S3_URI
-    if [[ -z "$SOURCE_S3_URI" ]]; then
-        error "Source S3 URI is required."
-        exit 1
-    fi
-    SOURCE_S3_URI=$(strip_trailing_slash "$SOURCE_S3_URI")
+    _read_s3_uri "Enter Source S3 URI (e.g., s3://bucket/prefix/)"
+    SOURCE_S3_URI="$READ_S3_URI"
 
     echo ""
     select_option "How many destination paths?" "1" "2" "3"
     NUM_DESTS=$((SELECTED_INDEX + 1))
 
     DEST_S3_URIS=()
+    DEST_ENVS=()
     for ((i=1; i<=NUM_DESTS; i++)); do
-        read -rp "$(echo -e "${BOLD}Enter Destination $i S3 URI${NC}: ")" dest
-        if [[ -z "$dest" ]]; then
-            error "Destination URI cannot be empty."
-            exit 1
-        fi
-        dest=$(strip_trailing_slash "$dest")
-        DEST_S3_URIS+=("$dest")
+        _read_s3_uri "Enter Destination $i S3 URI"
+        DEST_S3_URIS+=("$READ_S3_URI")
+        DEST_ENVS+=("unknown")
     done
 
     echo ""
@@ -91,6 +117,11 @@ _collect_inputs_manual() {
         while true; do
             read -rp "  File: " fname
             [[ -z "$fname" ]] && break
+            if ! validate_object_key "$fname"; then
+                error "  Not a safe object key: $fname"
+                error "  Expected a relative key without spaces, quotes or '..'."
+                continue
+            fi
             FILES_LIST+=("$fname")
         done
         if [[ ${#FILES_LIST[@]} -eq 0 ]]; then

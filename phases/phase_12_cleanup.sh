@@ -7,120 +7,13 @@ run_phase_12() {
     LOG_UPLOADED=false
     LOG_S3_PREFIX=""
 
-    # Determine log bucket
-    if [[ -z "$S3_LOG_BUCKET" ]]; then
-        S3_LOG_BUCKET=$(get_bucket_name "${DEST_S3_URIS[0]}")
-        info "No --log-bucket specified. Defaulting to first destination bucket: $S3_LOG_BUCKET"
-    fi
-
-    S3_LOG_BUCKET_NAME=$(echo "$S3_LOG_BUCKET" | sed 's|s3://||' | cut -d'/' -f1)
-    LOG_S3_PREFIX="s3://${S3_LOG_BUCKET_NAME}/break-glass-logs/${TICKET_ID}/${TIMESTAMP}"
-    info "Uploading logs to: ${LOG_S3_PREFIX}/"
-    echo ""
-
-    # Flush log file
-    sync 2>/dev/null || true
-
-    # Generate metadata.json
-    METADATA_FILE="${LOG_DIR}/metadata_${TIMESTAMP}.json"
-
-    DEST_JSON_ARRAY="["
-    for ((i=0; i<${#DEST_S3_URIS[@]}; i++)); do
-        DEST_JSON_ARRAY+="\"${DEST_S3_URIS[$i]}\""
-        if (( i < ${#DEST_S3_URIS[@]} - 1 )); then DEST_JSON_ARRAY+=","; fi
-    done
-    DEST_JSON_ARRAY+="]"
-
-    FILES_JSON_ARRAY="["
-    if [[ ${#FILES_LIST[@]} -gt 0 ]]; then
-        for ((i=0; i<${#FILES_LIST[@]}; i++)); do
-            FILES_JSON_ARRAY+="\"${FILES_LIST[$i]}\""
-            if (( i < ${#FILES_LIST[@]} - 1 )); then FILES_JSON_ARRAY+=","; fi
-        done
-    fi
-    FILES_JSON_ARRAY+="]"
-
-    POD_ARN=$(echo "${POD_IDENTITY:-}" | grep -oP '"Arn"\s*:\s*"\K[^"]+' || echo "unknown")
-    COPY_STATUS="success"
-    if [[ "${COPY_ERRORS:-0}" -gt 0 ]]; then COPY_STATUS="partial_failure"; fi
-
-    cat > "$METADATA_FILE" <<METAEOF
-{
-    "ticket_id": "${TICKET_ID}",
-    "timestamp": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
-    "operator": "$(whoami)",
-    "profile": "${AWS_PROFILE}",
-    "region": "${REGION}",
-    "cluster": "${CLUSTER_NAME}",
-    "cluster_arn": "${CLUSTER_ARN}",
-    "context": "${KUBE_CONTEXT_ALIAS}",
-    "copy_mode": "${COPY_MODE}",
-    "source": "${SOURCE_S3_URI}",
-    "destinations": ${DEST_JSON_ARRAY},
-    "files": ${FILES_JSON_ARRAY},
-    "duration_seconds": ${COPY_DURATION:-0},
-    "errors": ${COPY_ERRORS:-0},
-    "status": "${COPY_STATUS}",
-    "pod_identity_arn": "${POD_ARN}",
-    "log_file": "run_${TIMESTAMP}.log",
-    "summary_file": "summary_${TICKET_ID}_${TIMESTAMP}.txt"
-}
-METAEOF
-    info "Generated metadata.json"
-
-    # Upload directly from host using aws CLI with SSO profile
-    UPLOAD_FAILED=false
-
-    info "Uploading log file to S3 (via host aws CLI)..."
-    if run_cmd aws s3 cp "$LOG_FILE" "${LOG_S3_PREFIX}/run_${TIMESTAMP}.log" \
-        --profile "$AWS_PROFILE" --region "$REGION" 2>/dev/null; then
-        success "✓ Log file uploaded."
-    else
-        warn "Failed to upload log file."
-        UPLOAD_FAILED=true
-    fi
-
-    info "Uploading metadata.json to S3..."
-    if run_cmd aws s3 cp "$METADATA_FILE" "${LOG_S3_PREFIX}/metadata.json" \
-        --profile "$AWS_PROFILE" --region "$REGION" 2>/dev/null; then
-        success "✓ metadata.json uploaded."
-    else
-        warn "Failed to upload metadata.json."
-        UPLOAD_FAILED=true
-    fi
-
-    if [[ "$UPLOAD_FAILED" != true ]]; then
-        LOG_UPLOADED=true
-        success "✅ Logs uploaded to: ${LOG_S3_PREFIX}/"
-    else
-        warn "⚠️  S3 log upload failed — local logs are still available at: $LOG_FILE"
-        warn "You can manually upload later from the local path."
-    fi
+    _write_metadata
+    _upload_logs
 
     echo ""
     divider
 
-    # ── Pod Cleanup ──
-    if [[ $POD_MODE_INDEX -eq 0 ]]; then
-        info "Pod mode was Option A (auto-cleanup). Deleting pod..."
-        run_cmd kubectl delete pod "$POD_NAME" -n "$NAMESPACE" \
-            --context "$KUBE_CONTEXT_ALIAS" --wait 2>/dev/null || true
-        success "Pod '$POD_NAME' deleted."
-    else
-        warn "Pod mode was Option B (keep pod). Pod '$POD_NAME' is still running."
-        echo ""
-        select_option "What would you like to do?" \
-            "Delete the pod now" \
-            "Keep the pod running (remember to delete manually later!)"
-        if [[ $SELECTED_INDEX -eq 0 ]]; then
-            run_cmd kubectl delete pod "$POD_NAME" -n "$NAMESPACE" \
-                --context "$KUBE_CONTEXT_ALIAS" --wait
-            success "Pod deleted."
-        else
-            warn "Pod is STILL RUNNING. Delete it when done:"
-            echo -e "  ${CYAN}kubectl delete pod $POD_NAME -n $NAMESPACE --context $KUBE_CONTEXT_ALIAS${NC}"
-        fi
-    fi
+    _cleanup_pod
 
     echo ""
     info "Verifying pod cleanup..."
@@ -129,4 +22,143 @@ METAEOF
     else
         success "Pod confirmed terminated."
     fi
+}
+
+_write_metadata() {
+    METADATA_FILE="${LOG_DIR}/metadata_${TIMESTAMP}.json"
+
+    local dest_json="[" files_json="[" failed_json="[" i
+    for ((i=0; i<${#DEST_S3_URIS[@]}; i++)); do
+        (( i > 0 )) && dest_json+=","
+        dest_json+="\"$(json_escape "${DEST_S3_URIS[$i]}")\""
+    done
+    dest_json+="]"
+    for ((i=0; i<${#FILES_LIST[@]}; i++)); do
+        (( i > 0 )) && files_json+=","
+        files_json+="\"$(json_escape "${FILES_LIST[$i]}")\""
+    done
+    files_json+="]"
+    for ((i=0; i<${#FAILED_OBJECTS[@]}; i++)); do
+        (( i > 0 )) && failed_json+=","
+        failed_json+="\"$(json_escape "${FAILED_OBJECTS[$i]}")\""
+    done
+    failed_json+="]"
+
+    local copy_status="success"
+    if [[ "${COPY_ERRORS:-0}" -gt 0 ]]; then copy_status="partial_failure"; fi
+
+    cat > "$METADATA_FILE" <<METAEOF
+{
+    "ticket_id": "$(json_escape "${TICKET_ID}")",
+    "timestamp": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
+    "operator": "$(json_escape "$(whoami)")",
+    "profile": "$(json_escape "${AWS_PROFILE}")",
+    "region": "$(json_escape "${REGION}")",
+    "cluster": "$(json_escape "${CLUSTER_NAME}")",
+    "cluster_arn": "$(json_escape "${CLUSTER_ARN}")",
+    "context": "$(json_escape "${KUBE_CONTEXT_ALIAS}")",
+    "pod_name": "$(json_escape "${POD_NAME}")",
+    "copy_mode": "$(json_escape "${COPY_MODE}")",
+    "source": "$(json_escape "${SOURCE_S3_URI}")",
+    "destinations": ${dest_json},
+    "files": ${files_json},
+    "duration_seconds": ${COPY_DURATION:-0},
+    "failed_destinations": ${COPY_ERRORS:-0},
+    "failed_objects_count": ${COPY_FAILED_OBJECTS:-0},
+    "failed_objects": ${failed_json},
+    "status": "${copy_status}",
+    "pod_identity_arn": "$(json_escape "${POD_IDENTITY_ARN:-unknown}")",
+    "log_file": "run_${TIMESTAMP}.log",
+    "summary_file": "summary_${TICKET_ID}_${TIMESTAMP}.txt"
+}
+METAEOF
+    info "Generated metadata.json"
+}
+
+_upload_logs() {
+    # Run logs list every object key that was copied, so they are not safe to
+    # drop into whichever client data bucket happens to be the destination.
+    if [[ -z "$S3_LOG_BUCKET" ]]; then
+        warn "No log bucket configured — skipping S3 upload. Logs stay local:"
+        warn "  $LOG_FILE"
+        warn "Set --log-bucket (a dedicated, access-controlled audit bucket) plus"
+        warn "--log-kms-key-id to archive them."
+        return 0
+    fi
+
+    local log_base
+    log_base=$(strip_trailing_slash "$S3_LOG_BUCKET")
+    [[ "$log_base" == s3://* ]] || log_base="s3://${log_base}"
+    if ! validate_s3_uri "$log_base"; then
+        error "--log-bucket is not a valid S3 URI: $S3_LOG_BUCKET — skipping upload."
+        return 0
+    fi
+
+    if [[ -z "$S3_LOG_KMS_KEY_ID" ]]; then
+        error "No KMS key configured for log upload — skipping it."
+        error "Audit logs must be encrypted with an approved KMS key; pass"
+        error "--log-kms-key-id (or set S3_LOG_KMS_KEY_ID). Logs stay local: $LOG_FILE"
+        return 0
+    fi
+
+    LOG_S3_PREFIX="${log_base}/break-glass-logs/${TICKET_ID}/${TIMESTAMP}"
+    info "Uploading logs to: ${LOG_S3_PREFIX}/"
+    echo ""
+
+    local upload_failed=false
+    info "Uploading log file to S3 (via host aws CLI)..."
+    if _upload_one "$LOG_FILE" "${LOG_S3_PREFIX}/run_${TIMESTAMP}.log"; then
+        success "✓ Log file uploaded."
+    else
+        warn "Failed to upload log file: $RUN_OUT"
+        upload_failed=true
+    fi
+
+    info "Uploading metadata.json to S3..."
+    if _upload_one "$METADATA_FILE" "${LOG_S3_PREFIX}/metadata.json"; then
+        success "✓ metadata.json uploaded."
+    else
+        warn "Failed to upload metadata.json: $RUN_OUT"
+        upload_failed=true
+    fi
+
+    if [[ "$upload_failed" != true ]]; then
+        LOG_UPLOADED=true
+        success "✅ Logs uploaded to: ${LOG_S3_PREFIX}/"
+    else
+        warn "⚠️  S3 log upload failed — local logs are still available at: $LOG_FILE"
+        warn "You can manually upload later from the local path."
+    fi
+}
+
+# Upload one artefact with explicit SSE-KMS.
+_upload_one() {
+    run_capture aws s3 cp "$1" "$2" \
+        --profile "$AWS_PROFILE" --region "$REGION" \
+        --sse aws:kms --sse-kms-key-id "$S3_LOG_KMS_KEY_ID"
+}
+
+_cleanup_pod() {
+    if [[ $POD_MODE_INDEX -eq 0 ]]; then
+        info "Pod mode was Option A (auto-cleanup). Deleting pod..."
+        delete_pod --wait || true
+        success "Pod '$POD_NAME' deleted."
+        CLEANUP_DONE=true
+        return
+    fi
+
+    warn "Pod mode was Option B (keep pod). Pod '$POD_NAME' is still running."
+    echo ""
+    select_option "What would you like to do?" \
+        "Delete the pod now" \
+        "Keep the pod running (remember to delete manually later!)"
+    if [[ $SELECTED_INDEX -eq 0 ]]; then
+        delete_pod --wait
+        success "Pod deleted."
+    else
+        warn "Pod is STILL RUNNING. Delete it when done:"
+        echo -e "  ${CYAN}kubectl delete pod $POD_NAME -n $NAMESPACE --context $KUBE_CONTEXT_ALIAS${NC}"
+        warn "Kubernetes will reap it after ${POD_TTL_SECONDS}s regardless."
+    fi
+    CLEANUP_DONE=true
 }

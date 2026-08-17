@@ -9,15 +9,20 @@ run_phase_01() {
 
     header "Phase 1: AWS SSO Login"
 
-    AWS_CONFIG="${HOME}/.aws/config"
-    if [[ ! -f "$AWS_CONFIG" ]]; then
-        error "AWS config file not found at $AWS_CONFIG"
-        exit 1
-    fi
-
-    mapfile -t PROFILES < <(grep -oP '(?<=\[profile ).*(?=\])' "$AWS_CONFIG" 2>/dev/null || true)
+    mapfile -t PROFILES < <(aws configure list-profiles 2>/dev/null || true)
     if [[ ${#PROFILES[@]} -eq 0 ]]; then
-        error "No SSO profiles found in $AWS_CONFIG"
+        # Older AWS CLI without `configure list-profiles`: read the config file.
+        AWS_CONFIG="${HOME}/.aws/config"
+        if [[ ! -f "$AWS_CONFIG" ]]; then
+            error "AWS config file not found at $AWS_CONFIG"
+            exit 1
+        fi
+        mapfile -t PROFILES < <(sed -n \
+            -e 's/^[[:space:]]*\[profile[[:space:]]\{1,\}\([^]]*\)\][[:space:]]*$/\1/p' \
+            -e 's/^[[:space:]]*\[\(default\)\][[:space:]]*$/\1/p' "$AWS_CONFIG")
+    fi
+    if [[ ${#PROFILES[@]} -eq 0 ]]; then
+        error "No AWS profiles found. Configure one with 'aws configure sso'."
         exit 1
     fi
 
@@ -31,11 +36,12 @@ run_phase_01() {
 
     echo ""
     info "Verifying caller identity..."
-    CALLER_IDENTITY=$(run_cmd aws sts get-caller-identity --profile "$AWS_PROFILE" 2>&1) || {
+    if ! run_capture aws sts get-caller-identity --profile "$AWS_PROFILE"; then
         error "SSO login verification failed. Ensure JIT access is active."
-        echo "$CALLER_IDENTITY"
+        echo "$RUN_OUT"
         exit 1
-    }
+    fi
+    CALLER_IDENTITY="$RUN_OUT"
     success "Authenticated successfully:"
     echo "$CALLER_IDENTITY"
 

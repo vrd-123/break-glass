@@ -11,34 +11,30 @@ run_phase_11() {
 
     for dest in "${DEST_S3_URIS[@]}"; do
         divider
-        SRC_URI="${SOURCE_S3_URI}/"
-        DEST_URI="${dest}/"
-
         info "Validating: $dest"
         echo ""
 
         info "11.1 — Dry-run check (should show no output if fully synced):"
-        DRYRUN_OUTPUT=$(pod_exec "aws s3 sync '${SRC_URI}' '${DEST_URI}' --dryrun 2>&1") || true
-        TRIMMED=$(echo "$DRYRUN_OUTPUT" | tr -d '[:space:]')
-        if [[ -z "$DRYRUN_OUTPUT" || -z "$TRIMMED" || "$TRIMMED" == "0" ]]; then
+        if ! pod_capture "aws s3 sync '${SOURCE_S3_URI}/' '${dest}/' --dryrun"; then
+            error "✖ Cannot validate — the dry-run itself failed:"
+            echo "$POD_OUT"
+        elif [[ -z "${POD_OUT//[[:space:]]/}" ]]; then
             success "✓ No remaining differences — copy is complete."
-        elif echo "$DRYRUN_OUTPUT" | grep -qi "error\|denied\|forbidden"; then
-            error "✖ Cannot validate — access denied."
         else
-            warn "Dry-run still shows pending objects:"
-            echo "$DRYRUN_OUTPUT"
+            warn "Dry-run still shows $(count_lines "$POD_OUT") pending object(s):"
+            printf '%s\n' "$POD_OUT" | head -n 20
         fi
 
         echo ""
         info "11.2 — Object count comparison:"
         echo ""
-        SOURCE_LS_URI="${SOURCE_S3_URI}/"
-        DEST_LS_URI="${dest}/"
         info "  SOURCE totals:"
-        pod_exec "aws s3 ls '${SOURCE_LS_URI}' --recursive --human-readable --summarize 2>&1 | tail -n 2" || true
+        pod_capture "aws s3 ls '${SOURCE_S3_URI}/' --recursive --human-readable --summarize" || true
+        printf '%s\n' "$POD_OUT" | tail -n 2
         echo ""
         info "  DESTINATION totals:"
-        pod_exec "aws s3 ls '${DEST_LS_URI}' --recursive --human-readable --summarize 2>&1 | tail -n 2" || true
+        pod_capture "aws s3 ls '${dest}/' --recursive --human-readable --summarize" || true
+        printf '%s\n' "$POD_OUT" | tail -n 2
     done
 
     echo ""
@@ -52,28 +48,35 @@ run_phase_11() {
     echo "  • New files added to source during sync"
     divider
 
-    echo ""
-    read -rp "$(echo -e "${YELLOW}Investigate exact mismatch objects? (Confluence Section 12) [y/N]: ${NC}")" do_mismatch
-    if [[ "$do_mismatch" =~ ^[Yy]$ ]]; then
+    if ask_yes_no "Investigate exact mismatch objects? (Confluence Section 12)"; then
         for dest in "${DEST_S3_URIS[@]}"; do
             divider
-            SRC_URI="${SOURCE_S3_URI}/"
-            DEST_URI="${dest}/"
-            info "Comparing: ${SRC_URI} vs ${DEST_URI}"
-            pod_exec "
-                aws s3 ls '${SRC_URI}' --recursive | awk '{print \\\$4}' | sort > /tmp/src.txt
-                aws s3 ls '${DEST_URI}' --recursive | awk '{print \\\$4}' | sort > /tmp/dst.txt
-                echo '--- Objects only in SOURCE ---'
-                comm -23 /tmp/src.txt /tmp/dst.txt | head -n 20
-                echo ''
-                echo '--- Objects only in DESTINATION ---'
-                comm -13 /tmp/src.txt /tmp/dst.txt | head -n 20
-                echo ''
-                echo 'Source count:' \\\$(wc -l < /tmp/src.txt)
-                echo 'Dest count:' \\\$(wc -l < /tmp/dst.txt)
-            " || warn "Mismatch investigation failed for $dest"
+            info "Comparing: ${SOURCE_S3_URI}/ vs ${dest}/"
+            _compare_prefixes "$dest"
         done
     fi
 
     save_checkpoint 11
+}
+
+# List both prefixes and diff the keys. The script body is sent over stdin
+# because escaping awk's $4 through `sh -c` produced a syntax error that left
+# the comparison silently reporting no differences.
+_compare_prefixes() {
+    local dest="$1" script="${POD_JOB_DIR}/compare.sh"
+    printf '%s\n' \
+        "#!/bin/sh" \
+        "aws s3 ls '${SOURCE_S3_URI}/' --recursive | awk '{ \$1=\"\"; \$2=\"\"; \$3=\"\"; sub(/^ +/, \"\"); print }' | sort > ${POD_JOB_DIR}/src.txt" \
+        "aws s3 ls '${dest}/' --recursive | awk '{ \$1=\"\"; \$2=\"\"; \$3=\"\"; sub(/^ +/, \"\"); print }' | sort > ${POD_JOB_DIR}/dst.txt" \
+        "echo '--- Objects only in SOURCE ---'" \
+        "comm -23 ${POD_JOB_DIR}/src.txt ${POD_JOB_DIR}/dst.txt | head -n 20" \
+        "echo ''" \
+        "echo '--- Objects only in DESTINATION ---'" \
+        "comm -13 ${POD_JOB_DIR}/src.txt ${POD_JOB_DIR}/dst.txt | head -n 20" \
+        "echo ''" \
+        "echo \"Source count: \$(wc -l < ${POD_JOB_DIR}/src.txt)\"" \
+        "echo \"Dest count:   \$(wc -l < ${POD_JOB_DIR}/dst.txt)\"" \
+        | pod_write_script "$script"
+
+    pod_exec "$script" || warn "Mismatch investigation failed for $dest"
 }

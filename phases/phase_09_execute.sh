@@ -11,61 +11,34 @@ run_phase_09() {
 
     COPY_START=$(date +%s)
     COPY_ERRORS=0
+    COPY_FAILED_OBJECTS=0
+    FAILED_OBJECTS=()
 
-    for dest in "${DEST_S3_URIS[@]}"; do
+    local idx dest job_body job_tag
+    for ((idx=0; idx<${#DEST_S3_URIS[@]}; idx++)); do
+        dest="${DEST_S3_URIS[$idx]}"
+        job_tag="copy-$((idx + 1))"
         divider
-        SRC_URI="${SOURCE_S3_URI}/"
-        DEST_URI="${dest}/"
 
-        info "Copying: ${SRC_URI} → ${DEST_URI}"
+        info "Copying: ${SOURCE_S3_URI}/ → ${dest}/"
         echo ""
 
-        DEST_FAILED=false
+        job_body=$(_build_copy_script "$dest")
 
-        case "$COPY_MODE" in
-            sync)
-                info "Running sync..."
-                if ! pod_exec "aws s3 sync '${SRC_URI}' '${DEST_URI}' --only-show-errors"; then
-                    error "Sync FAILED for destination: $dest"
-                    COPY_ERRORS=$((COPY_ERRORS + 1))
-                    DEST_FAILED=true
-                fi
-                ;;
-            cp-files)
-                info "Running batch file copy (${#FILES_LIST[@]} files)..."
-                FILE_ERRORS=0
-                for f in "${FILES_LIST[@]}"; do
-                    SRC_FILE="${SOURCE_S3_URI}/${f}"
-                    DEST_FILE="${dest}/${f}"
-                    echo -ne "  Copying: ${f} ... "
-                    if pod_exec "aws s3 cp '${SRC_FILE}' '${DEST_FILE}'" 2>/dev/null; then
-                        echo -e "${GREEN}OK${NC}"
-                    else
-                        echo -e "${RED}FAILED${NC}"
-                        FILE_ERRORS=$((FILE_ERRORS + 1))
-                    fi
-                done
-                if [[ $FILE_ERRORS -gt 0 ]]; then
-                    error "$FILE_ERRORS/${#FILES_LIST[@]} file(s) FAILED for destination: $dest"
-                    COPY_ERRORS=$((COPY_ERRORS + 1))
-                    DEST_FAILED=true
-                fi
-                ;;
-            cp-recursive)
-                info "Running recursive copy..."
-                if ! pod_exec "aws s3 cp '${SRC_URI}' '${DEST_URI}' --recursive"; then
-                    error "Recursive copy FAILED for destination: $dest"
-                    COPY_ERRORS=$((COPY_ERRORS + 1))
-                    DEST_FAILED=true
-                fi
-                ;;
-        esac
+        # The transfer runs detached inside the pod: a dropped kubectl session,
+        # VPN drop or host sleep no longer kills a multi-hour copy.
+        pod_job_start "$job_tag" "$job_body"
+        success "Transfer started in the pod (detached). Log: ${POD_JOB_LOG}"
+        info "Streaming output; safe to leave running."
+        echo ""
 
-        if [[ "$DEST_FAILED" == false ]]; then
+        if pod_job_wait "$POLL_INTERVAL"; then
             success "✅ Copy completed successfully for: $dest"
         else
             error "❌ Copy had errors for: $dest"
-            if [[ ${#DEST_S3_URIS[@]} -gt 1 ]]; then
+            COPY_ERRORS=$((COPY_ERRORS + 1))
+            _collect_failed_objects
+            if (( idx < ${#DEST_S3_URIS[@]} - 1 )); then
                 confirm_proceed "Continue with next destination?"
             fi
         fi
@@ -77,8 +50,54 @@ run_phase_09() {
     info "Total copy duration: ${COPY_DURATION}s"
 
     if [[ $COPY_ERRORS -gt 0 ]]; then
-        warn "$COPY_ERRORS destination(s) had errors. Check output above."
+        warn "$COPY_ERRORS of ${#DEST_S3_URIS[@]} destination(s) had errors."
+        if [[ ${#FAILED_OBJECTS[@]} -gt 0 ]]; then
+            warn "Objects that failed to copy (${#FAILED_OBJECTS[@]}):"
+            for f in "${FAILED_OBJECTS[@]}"; do
+                echo "  • $f"
+            done
+        fi
     fi
 
     save_checkpoint 9
+}
+
+# Build the shell script that runs inside the pod for one destination.
+# Every interpolated value is validated in Phase 3 / import, so single quotes
+# here cannot be escaped by a crafted path or file name.
+_build_copy_script() {
+    local dest="$1" f
+    local lines=("#!/bin/sh")
+
+    case "$COPY_MODE" in
+        sync)
+            lines+=("aws s3 sync '${SOURCE_S3_URI}/' '${dest}/' --only-show-errors")
+            ;;
+        cp-recursive)
+            lines+=("aws s3 cp '${SOURCE_S3_URI}/' '${dest}/' --recursive")
+            ;;
+        cp-files)
+            lines+=("rc=0")
+            for f in "${FILES_LIST[@]}"; do
+                lines+=("if aws s3 cp '${SOURCE_S3_URI}/${f}' '${dest}/${f}'; then echo 'COPIED: ${f}'; else echo 'FAILED: ${f}'; rc=1; fi")
+            done
+            lines+=('exit $rc')
+            ;;
+    esac
+
+    printf '%s\n' "${lines[@]}"
+}
+
+# Read the per-object failures the pod job recorded, so the summary and the
+# audit record name the objects instead of only counting destinations.
+_collect_failed_objects() {
+    [[ "$COPY_MODE" != "cp-files" ]] && return 0
+    pod_capture "grep '^FAILED: ' '${POD_JOB_LOG}' 2>/dev/null || true" || return 0
+    [[ -z "${POD_OUT//[[:space:]]/}" ]] && return 0
+    local line
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        FAILED_OBJECTS+=("${line#FAILED: }")
+    done <<< "$POD_OUT"
+    COPY_FAILED_OBJECTS=${#FAILED_OBJECTS[@]}
 }
