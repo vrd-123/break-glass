@@ -4,18 +4,59 @@
 
 mkdir -p "$CHECKPOINT_DIR"
 
+declare -A CKPT=()
+
 clean_old_checkpoints() {
     find "$CHECKPOINT_DIR" -name "*.checkpoint" -mtime +${CHECKPOINT_MAX_AGE_DAYS} -delete 2>/dev/null || true
+}
+
+# Checkpoint file names, sorted. Avoids `find -printf`, which is GNU-only.
+list_checkpoints() {
+    local f
+    for f in "$CHECKPOINT_DIR"/*.checkpoint; do
+        [[ -e "$f" ]] || continue
+        printf '%s\n' "${f##*/}"
+    done | sort
+}
+
+# Read a checkpoint as data into CKPT. Sourcing it would execute whatever the
+# file contains, and checkpoints are on-disk files anything could have edited.
+parse_checkpoint_file() {
+    local file="$1" line key val
+    CKPT=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+        [[ "$line" =~ ^(CHECKPOINT_[A-Z0-9_]+)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"
+        val="${BASH_REMATCH[2]}"
+        val="${val%\"}"; val="${val#\"}"
+        CKPT["$key"]="$val"
+    done < "$file"
+    [[ -n "${CKPT[CHECKPOINT_PHASE]:-}" ]]
 }
 
 save_checkpoint() {
     local phase_num="$1"
     local ticket="${TICKET_ID:-UNKNOWN}"
+
+    # TICKET_ID reaches a file path here, so keep it to the validated shape.
+    validate_ticket_id "$ticket" || ticket="UNKNOWN"
     local ckpt_file="${CHECKPOINT_DIR}/${ticket}.checkpoint"
+
+    # Phases 1-2 run before the ticket is known; drop that placeholder file
+    # once the real ticket arrives so it stops showing up in the resume list.
+    if [[ "$ticket" != "UNKNOWN" && -f "${CHECKPOINT_DIR}/UNKNOWN.checkpoint" ]]; then
+        rm -f "${CHECKPOINT_DIR}/UNKNOWN.checkpoint"
+    fi
 
     local dest_list=""
     for d in "${DEST_S3_URIS[@]:-}"; do dest_list+="${d}|"; done
     dest_list="${dest_list%|}"
+
+    local dest_env_list=""
+    for e in "${DEST_ENVS[@]:-}"; do dest_env_list+="${e}|"; done
+    dest_env_list="${dest_env_list%|}"
 
     local files_list_str=""
     for f in "${FILES_LIST[@]:-}"; do files_list_str+="${f}|"; done
@@ -25,6 +66,7 @@ save_checkpoint() {
 # Break-Glass Checkpoint — ${ticket}
 # Last updated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
 CHECKPOINT_PHASE=${phase_num}
+CHECKPOINT_SAVED_AT="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 CHECKPOINT_TICKET_ID="${ticket}"
 CHECKPOINT_AWS_PROFILE="${AWS_PROFILE:-}"
 CHECKPOINT_REGION="${REGION:-}"
@@ -33,43 +75,55 @@ CHECKPOINT_CLUSTER_ARN="${CLUSTER_ARN:-}"
 CHECKPOINT_KUBE_CONTEXT_ALIAS="${KUBE_CONTEXT_ALIAS:-}"
 CHECKPOINT_SOURCE_S3_URI="${SOURCE_S3_URI:-}"
 CHECKPOINT_DEST_S3_URIS="${dest_list}"
+CHECKPOINT_DEST_ENVS="${dest_env_list}"
 CHECKPOINT_COPY_MODE="${COPY_MODE:-}"
 CHECKPOINT_FILES_LIST="${files_list_str}"
 CHECKPOINT_POD_MODE_INDEX="${POD_MODE_INDEX:-0}"
-CHECKPOINT_POD_NAME="${POD_NAME:-s3-sync-pod}"
+CHECKPOINT_POD_NAME="${POD_NAME:-}"
 CHECKPOINT_NAMESPACE="${NAMESPACE:-break-glass}"
+CHECKPOINT_POD_IDENTITY_ARN="${POD_IDENTITY_ARN:-}"
+CHECKPOINT_SOURCE_TOTAL_OBJECTS="${SOURCE_TOTAL_OBJECTS:-}"
+CHECKPOINT_SOURCE_TOTAL_SIZE="${SOURCE_TOTAL_SIZE:-}"
 CHECKPOINT_COPY_DURATION="${COPY_DURATION:-0}"
 CHECKPOINT_COPY_ERRORS="${COPY_ERRORS:-0}"
+CHECKPOINT_COPY_FAILED_OBJECTS="${COPY_FAILED_OBJECTS:-0}"
 CKPT
 }
 
 load_checkpoint() {
     local ckpt_file="$1"
-    # shellcheck disable=SC1090
-    source "$ckpt_file"
+    parse_checkpoint_file "$ckpt_file" || { error "Could not parse checkpoint: $ckpt_file"; exit 1; }
 
-    TICKET_ID="$CHECKPOINT_TICKET_ID"
-    AWS_PROFILE="$CHECKPOINT_AWS_PROFILE"
-    REGION="$CHECKPOINT_REGION"
-    CLUSTER_NAME="$CHECKPOINT_CLUSTER_NAME"
-    CLUSTER_ARN="$CHECKPOINT_CLUSTER_ARN"
-    KUBE_CONTEXT_ALIAS="$CHECKPOINT_KUBE_CONTEXT_ALIAS"
-    SOURCE_S3_URI="$CHECKPOINT_SOURCE_S3_URI"
-    COPY_MODE="$CHECKPOINT_COPY_MODE"
-    POD_MODE_INDEX="$CHECKPOINT_POD_MODE_INDEX"
-    POD_NAME="$CHECKPOINT_POD_NAME"
-    NAMESPACE="$CHECKPOINT_NAMESPACE"
-    COPY_DURATION="${CHECKPOINT_COPY_DURATION:-0}"
-    COPY_ERRORS="${CHECKPOINT_COPY_ERRORS:-0}"
+    TICKET_ID="${CKPT[CHECKPOINT_TICKET_ID]:-UNKNOWN}"
+    AWS_PROFILE="${CKPT[CHECKPOINT_AWS_PROFILE]:-}"
+    REGION="${CKPT[CHECKPOINT_REGION]:-}"
+    CLUSTER_NAME="${CKPT[CHECKPOINT_CLUSTER_NAME]:-}"
+    CLUSTER_ARN="${CKPT[CHECKPOINT_CLUSTER_ARN]:-}"
+    KUBE_CONTEXT_ALIAS="${CKPT[CHECKPOINT_KUBE_CONTEXT_ALIAS]:-}"
+    SOURCE_S3_URI="${CKPT[CHECKPOINT_SOURCE_S3_URI]:-}"
+    COPY_MODE="${CKPT[CHECKPOINT_COPY_MODE]:-}"
+    POD_MODE_INDEX="${CKPT[CHECKPOINT_POD_MODE_INDEX]:-0}"
+    POD_NAME="${CKPT[CHECKPOINT_POD_NAME]:-}"
+    NAMESPACE="${CKPT[CHECKPOINT_NAMESPACE]:-break-glass}"
+    POD_IDENTITY_ARN="${CKPT[CHECKPOINT_POD_IDENTITY_ARN]:-}"
+    SOURCE_TOTAL_OBJECTS="${CKPT[CHECKPOINT_SOURCE_TOTAL_OBJECTS]:-}"
+    SOURCE_TOTAL_SIZE="${CKPT[CHECKPOINT_SOURCE_TOTAL_SIZE]:-}"
+    COPY_DURATION="${CKPT[CHECKPOINT_COPY_DURATION]:-0}"
+    COPY_ERRORS="${CKPT[CHECKPOINT_COPY_ERRORS]:-0}"
+    COPY_FAILED_OBJECTS="${CKPT[CHECKPOINT_COPY_FAILED_OBJECTS]:-0}"
 
-    IFS='|' read -ra DEST_S3_URIS <<< "$CHECKPOINT_DEST_S3_URIS"
-    IFS='|' read -ra FILES_LIST <<< "${CHECKPOINT_FILES_LIST:-}"
+    DEST_S3_URIS=()
+    DEST_ENVS=()
+    FILES_LIST=()
+    [[ -n "${CKPT[CHECKPOINT_DEST_S3_URIS]:-}" ]] && IFS='|' read -ra DEST_S3_URIS <<< "${CKPT[CHECKPOINT_DEST_S3_URIS]}"
+    [[ -n "${CKPT[CHECKPOINT_DEST_ENVS]:-}" ]] && IFS='|' read -ra DEST_ENVS <<< "${CKPT[CHECKPOINT_DEST_ENVS]}"
+    [[ -n "${CKPT[CHECKPOINT_FILES_LIST]:-}" ]] && IFS='|' read -ra FILES_LIST <<< "${CKPT[CHECKPOINT_FILES_LIST]}"
 }
 
 show_checkpoint() {
     local ckpt_file="$1"
-    # shellcheck disable=SC1090
-    source "$ckpt_file"
+    parse_checkpoint_file "$ckpt_file" || { error "Could not parse checkpoint: $ckpt_file"; return 1; }
+
     local phase_names=(
         "Phase 0: Pre-flight Checks"
         "Phase 1: AWS SSO Login"
@@ -86,27 +140,30 @@ show_checkpoint() {
         "Phase 12: Cleanup"
         "Phase 13: Summary"
     )
-    local last_phase_name="${phase_names[$CHECKPOINT_PHASE]:-Phase $CHECKPOINT_PHASE}"
-    local saved_at
-    saved_at=$(grep '^# Last updated:' "$ckpt_file" | sed 's/# Last updated: //')
+    local ckpt_phase="${CKPT[CHECKPOINT_PHASE]}"
+    local last_phase_name="${phase_names[$ckpt_phase]:-Phase $ckpt_phase}"
 
     echo -e "${BOLD}╔═══════════════════════════════════════════════════════════════╗${NC}"
     echo -e "${BOLD}║              EXISTING CHECKPOINT FOUND                        ║${NC}"
     echo -e "${BOLD}╠═══════════════════════════════════════════════════════════════╣${NC}"
-    echo -e "  ${BOLD}Ticket:${NC}       $CHECKPOINT_TICKET_ID"
+    echo -e "  ${BOLD}Ticket:${NC}       ${CKPT[CHECKPOINT_TICKET_ID]:-}"
     echo -e "  ${BOLD}Last Phase:${NC}   ${last_phase_name} ✓"
-    echo -e "  ${BOLD}Saved At:${NC}     ${saved_at}"
-    echo -e "  ${BOLD}Profile:${NC}      $CHECKPOINT_AWS_PROFILE"
-    echo -e "  ${BOLD}Region:${NC}       $CHECKPOINT_REGION"
-    echo -e "  ${BOLD}Cluster:${NC}      $CHECKPOINT_CLUSTER_NAME (context: $CHECKPOINT_KUBE_CONTEXT_ALIAS)"
-    echo -e "  ${BOLD}Source:${NC}       $CHECKPOINT_SOURCE_S3_URI"
-    IFS='|' read -ra _dests <<< "$CHECKPOINT_DEST_S3_URIS"
+    echo -e "  ${BOLD}Saved At:${NC}     ${CKPT[CHECKPOINT_SAVED_AT]:-unknown}"
+    echo -e "  ${BOLD}Profile:${NC}      ${CKPT[CHECKPOINT_AWS_PROFILE]:-}"
+    echo -e "  ${BOLD}Region:${NC}       ${CKPT[CHECKPOINT_REGION]:-}"
+    echo -e "  ${BOLD}Cluster:${NC}      ${CKPT[CHECKPOINT_CLUSTER_NAME]:-} (context: ${CKPT[CHECKPOINT_KUBE_CONTEXT_ALIAS]:-})"
+    echo -e "  ${BOLD}Source:${NC}       ${CKPT[CHECKPOINT_SOURCE_S3_URI]:-}"
+    local _dests=()
+    [[ -n "${CKPT[CHECKPOINT_DEST_S3_URIS]:-}" ]] && IFS='|' read -ra _dests <<< "${CKPT[CHECKPOINT_DEST_S3_URIS]}"
     for ((i=0; i<${#_dests[@]}; i++)); do
         echo -e "  ${BOLD}Dest $((i+1)):${NC}       ${_dests[$i]}"
     done
-    echo -e "  ${BOLD}Copy Mode:${NC}    $CHECKPOINT_COPY_MODE"
-    if [[ -n "${CHECKPOINT_FILES_LIST:-}" ]]; then
-        echo -e "  ${BOLD}Files:${NC}        ${CHECKPOINT_FILES_LIST//|/, }"
+    echo -e "  ${BOLD}Copy Mode:${NC}    ${CKPT[CHECKPOINT_COPY_MODE]:-}"
+    if [[ -n "${CKPT[CHECKPOINT_FILES_LIST]:-}" ]]; then
+        echo -e "  ${BOLD}Files:${NC}        ${CKPT[CHECKPOINT_FILES_LIST]//|/, }"
+    fi
+    if [[ -n "${CKPT[CHECKPOINT_POD_NAME]:-}" ]]; then
+        echo -e "  ${BOLD}Pod:${NC}          ${CKPT[CHECKPOINT_POD_NAME]}"
     fi
     echo -e "${BOLD}╚═══════════════════════════════════════════════════════════════╝${NC}"
 }
@@ -114,7 +171,7 @@ show_checkpoint() {
 # Handle --clear-checkpoints
 handle_clear_checkpoints() {
     local local_count
-    local_count=$(find "$CHECKPOINT_DIR" -name "*.checkpoint" 2>/dev/null | wc -l)
+    local_count=$(list_checkpoints | wc -l | tr -d '[:space:]')
     if [[ "$local_count" -gt 0 ]]; then
         rm -f "${CHECKPOINT_DIR}"/*.checkpoint
         success "Deleted $local_count checkpoint file(s)."
@@ -124,119 +181,102 @@ handle_clear_checkpoints() {
     exit 0
 }
 
+# Shared by --resume and auto-detection: show the checkpoint, ask how to
+# resume, and set START_PHASE.
+choose_resume_point() {
+    local ckpt_file="$1"
+    show_checkpoint "$ckpt_file" || exit 1
+    echo ""
+    parse_checkpoint_file "$ckpt_file"
+    local next_phase=$(( ${CKPT[CHECKPOINT_PHASE]} + 1 ))
+
+    select_option "How would you like to resume?" \
+        "Resume from Phase ${next_phase} (next incomplete phase)" \
+        "Jump to a specific phase" \
+        "Start fresh (delete this checkpoint)"
+
+    case $SELECTED_INDEX in
+        0)
+            load_checkpoint "$ckpt_file"
+            START_PHASE=$next_phase
+            success "Resuming from Phase ${START_PHASE}."
+            ;;
+        1)
+            echo ""
+            read -rp "$(echo -e "${BOLD}Enter phase number to jump to (0-13): ${NC}")" jump_to
+            if [[ "$jump_to" =~ ^[0-9]+$ ]] && (( jump_to >= 0 && jump_to <= 13 )); then
+                load_checkpoint "$ckpt_file"
+                START_PHASE=$jump_to
+                success "Jumping to Phase ${START_PHASE}."
+            else
+                error "Invalid phase number."
+                exit 1
+            fi
+            ;;
+        2)
+            rm -f "$ckpt_file"
+            success "Checkpoint deleted. Starting fresh."
+            START_PHASE=0
+            ;;
+    esac
+}
+
 # Handle --resume logic
 handle_resume() {
+    local ckpt_file=""
     if [[ -n "$CLI_RESUME_TICKET" ]]; then
-        CKPT_FILE="${CHECKPOINT_DIR}/${CLI_RESUME_TICKET}.checkpoint"
-        if [[ ! -f "$CKPT_FILE" ]]; then
+        ckpt_file="${CHECKPOINT_DIR}/${CLI_RESUME_TICKET}.checkpoint"
+        if [[ ! -f "$ckpt_file" ]]; then
             error "No checkpoint found for ticket: $CLI_RESUME_TICKET"
             exit 1
         fi
     else
-        mapfile -t CKPT_FILES < <(find "$CHECKPOINT_DIR" -name "*.checkpoint" -printf "%f\n" 2>/dev/null | sort)
+        mapfile -t CKPT_FILES < <(list_checkpoints)
         if [[ ${#CKPT_FILES[@]} -eq 0 ]]; then
             info "No checkpoints found. Starting fresh."
             CLI_RESUME=""
             return
-        else
-            echo ""
-            echo -e "${BOLD}Available checkpoints:${NC}"
-            CKPT_LABELS=()
-            for cf in "${CKPT_FILES[@]}"; do
-                ticket_name="${cf%.checkpoint}"
-                saved_at=$(grep '^# Last updated:' "${CHECKPOINT_DIR}/${cf}" | sed 's/# Last updated: //')
-                # shellcheck disable=SC1090
-                source "${CHECKPOINT_DIR}/${cf}"
-                CKPT_LABELS+=("${ticket_name}  (Phase ${CHECKPOINT_PHASE}, saved ${saved_at})")
-            done
-            select_option "Select checkpoint to resume:" "${CKPT_LABELS[@]}"
-            CKPT_FILE="${CHECKPOINT_DIR}/${CKPT_FILES[$SELECTED_INDEX]}"
         fi
-    fi
-
-    if [[ -n "${CKPT_FILE:-}" && -f "${CKPT_FILE:-}" ]]; then
-        show_checkpoint "$CKPT_FILE"
         echo ""
-        # shellcheck disable=SC1090
-        source "$CKPT_FILE"
-        NEXT_PHASE=$((CHECKPOINT_PHASE + 1))
-
-        select_option "How would you like to resume?" \
-            "Resume from Phase ${NEXT_PHASE} (next incomplete phase)" \
-            "Jump to a specific phase" \
-            "Start fresh (delete this checkpoint)"
-
-        case $SELECTED_INDEX in
-            0)
-                load_checkpoint "$CKPT_FILE"
-                START_PHASE=$NEXT_PHASE
-                success "Resuming from Phase ${START_PHASE}."
-                ;;
-            1)
-                echo ""
-                read -rp "$(echo -e "${BOLD}Enter phase number to jump to (0-13): ${NC}")" jump_to
-                if [[ "$jump_to" =~ ^[0-9]+$ ]] && (( jump_to >= 0 && jump_to <= 13 )); then
-                    load_checkpoint "$CKPT_FILE"
-                    START_PHASE=$jump_to
-                    success "Jumping to Phase ${START_PHASE}."
-                else
-                    error "Invalid phase number."
-                    exit 1
-                fi
-                ;;
-            2)
-                rm -f "$CKPT_FILE"
-                success "Checkpoint deleted. Starting fresh."
-                START_PHASE=0
-                ;;
-        esac
+        echo -e "${BOLD}Available checkpoints:${NC}"
+        CKPT_LABELS=()
+        for cf in "${CKPT_FILES[@]}"; do
+            parse_checkpoint_file "${CHECKPOINT_DIR}/${cf}" || continue
+            CKPT_LABELS+=("${cf%.checkpoint}  (Phase ${CKPT[CHECKPOINT_PHASE]}, saved ${CKPT[CHECKPOINT_SAVED_AT]:-unknown})")
+        done
+        select_option "Select checkpoint to resume:" "${CKPT_LABELS[@]}"
+        ckpt_file="${CHECKPOINT_DIR}/${CKPT_FILES[$SELECTED_INDEX]}"
     fi
+
+    [[ -f "$ckpt_file" ]] && choose_resume_point "$ckpt_file"
 }
 
 # Auto-detect existing checkpoints (no --resume flag)
 handle_auto_checkpoint() {
-    mapfile -t AUTO_CKPTS < <(find "$CHECKPOINT_DIR" -name "*.checkpoint" -printf "%f\n" 2>/dev/null | sort)
-    if [[ ${#AUTO_CKPTS[@]} -gt 0 ]]; then
-        echo ""
-        warn "Found ${#AUTO_CKPTS[@]} existing checkpoint(s)."
+    mapfile -t AUTO_CKPTS < <(list_checkpoints)
+    [[ ${#AUTO_CKPTS[@]} -eq 0 ]] && return
+
+    echo ""
+    warn "Found ${#AUTO_CKPTS[@]} existing checkpoint(s)."
+    for cf in "${AUTO_CKPTS[@]}"; do
+        info "  • ${cf%.checkpoint}"
+    done
+    echo ""
+    select_option "What would you like to do?" \
+        "Start fresh (ignore checkpoints)" \
+        "Resume a checkpoint"
+    [[ $SELECTED_INDEX -eq 0 ]] && return
+
+    local ckpt_file
+    if [[ ${#AUTO_CKPTS[@]} -eq 1 ]]; then
+        ckpt_file="${CHECKPOINT_DIR}/${AUTO_CKPTS[0]}"
+    else
+        CKPT_LABELS=()
         for cf in "${AUTO_CKPTS[@]}"; do
-            ticket_name="${cf%.checkpoint}"
-            info "  • $ticket_name"
+            CKPT_LABELS+=("${cf%.checkpoint}")
         done
-        echo ""
-        select_option "What would you like to do?" \
-            "Start fresh (ignore checkpoints)" \
-            "Resume a checkpoint"
-        if [[ $SELECTED_INDEX -eq 1 ]]; then
-            if [[ ${#AUTO_CKPTS[@]} -eq 1 ]]; then
-                CKPT_FILE="${CHECKPOINT_DIR}/${AUTO_CKPTS[0]}"
-            else
-                CKPT_LABELS=()
-                for cf in "${AUTO_CKPTS[@]}"; do
-                    ticket_name="${cf%.checkpoint}"
-                    CKPT_LABELS+=("$ticket_name")
-                done
-                select_option "Select checkpoint:" "${CKPT_LABELS[@]}"
-                CKPT_FILE="${CHECKPOINT_DIR}/${AUTO_CKPTS[$SELECTED_INDEX]}"
-            fi
-            show_checkpoint "$CKPT_FILE"
-            # shellcheck disable=SC1090
-            source "$CKPT_FILE"
-            NEXT_PHASE=$((CHECKPOINT_PHASE + 1))
-            select_option "How would you like to resume?" \
-                "Resume from Phase ${NEXT_PHASE}" \
-                "Jump to a specific phase" \
-                "Start fresh"
-            case $SELECTED_INDEX in
-                0) load_checkpoint "$CKPT_FILE"; START_PHASE=$NEXT_PHASE ;;
-                1)
-                    read -rp "$(echo -e "${BOLD}Enter phase number (0-13): ${NC}")" jump_to
-                    if [[ "$jump_to" =~ ^[0-9]+$ ]] && (( jump_to >= 0 && jump_to <= 13 )); then
-                        load_checkpoint "$CKPT_FILE"; START_PHASE=$jump_to
-                    else error "Invalid phase."; exit 1; fi
-                    ;;
-                2) START_PHASE=0 ;;
-            esac
-        fi
+        select_option "Select checkpoint:" "${CKPT_LABELS[@]}"
+        ckpt_file="${CHECKPOINT_DIR}/${AUTO_CKPTS[$SELECTED_INDEX]}"
     fi
+    choose_resume_point "$ckpt_file"
 }
